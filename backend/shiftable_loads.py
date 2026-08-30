@@ -1,0 +1,61 @@
+import sqlite3
+
+# Define which zones have flexible timing (can be shifted) vs fixed (must run on schedule)
+SHIFTABLE_ZONES = {
+    "Kitchen": {"shiftable": True, "reason": "Water heating can be scheduled flexibly"},
+    "Labs": {"shiftable": False, "reason": "Research schedules are fixed"},
+    "Heating": {"shiftable": False, "reason": "Life-critical, must run continuously"},
+    "Dorms": {"shiftable": False, "reason": "Life-critical, must run continuously"}
+}
+
+def get_connection():
+    conn = sqlite3.connect("station_data.db")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def find_shift_recommendations():
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    # Find hours in the next 24 hours (using recent historical pattern as a stand-in) with renewable surplus
+    cursor.execute("""
+        SELECT r.timestamp, r.solar_kw, r.wind_kw,
+               (SELECT SUM(c.power_kw) FROM consumption c WHERE c.timestamp = r.timestamp) as demand_kw
+        FROM renewables r
+        ORDER BY r.timestamp DESC
+        LIMIT 24
+    """)
+    rows = cursor.fetchall()
+    conn.close()
+
+    surplus_windows = []
+    for row in rows:
+        renewable_kw = row["solar_kw"] + row["wind_kw"]
+        demand_kw = row["demand_kw"] or 0
+        surplus = renewable_kw - demand_kw
+        if surplus > 0:
+            surplus_windows.append({"timestamp": row["timestamp"], "surplus_kw": round(surplus, 2)})
+
+    recommendations = []
+    shiftable_zone_names = [z for z, info in SHIFTABLE_ZONES.items() if info["shiftable"]]
+
+    if surplus_windows and shiftable_zone_names:
+        best_window = max(surplus_windows, key=lambda x: x["surplus_kw"])
+        for zone in shiftable_zone_names:
+            recommendations.append({
+                "zone": zone,
+                "reason": SHIFTABLE_ZONES[zone]["reason"],
+                "suggested_shift_to": best_window["timestamp"],
+                "available_surplus_kw": best_window["surplus_kw"]
+            })
+
+    return {
+        "shiftable_zones": shiftable_zone_names,
+        "surplus_windows_found": len(surplus_windows),
+        "recommendations": recommendations
+    }
+
+
+if __name__ == "__main__":
+    result = find_shift_recommendations()
+    print(result)
