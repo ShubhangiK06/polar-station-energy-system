@@ -1,6 +1,5 @@
 import sqlite3
 
-# Define which zones have flexible timing (can be shifted) vs fixed (must run on schedule)
 SHIFTABLE_ZONES = {
     "Kitchen": {"shiftable": True, "reason": "Water heating can be scheduled flexibly"},
     "Labs": {"shiftable": False, "reason": "Research schedules are fixed"},
@@ -13,18 +12,18 @@ def get_connection():
     conn.row_factory = sqlite3.Row
     return conn
 
-def find_shift_recommendations():
+def find_shift_recommendations(station_id="bharati"):
     conn = get_connection()
     cursor = conn.cursor()
 
-    # Find hours in the next 24 hours (using recent historical pattern as a stand-in) with renewable surplus
     cursor.execute("""
         SELECT r.timestamp, r.solar_kw, r.wind_kw,
-               (SELECT SUM(c.power_kw) FROM consumption c WHERE c.timestamp = r.timestamp) as demand_kw
+               (SELECT SUM(c.power_kw) FROM consumption c WHERE c.timestamp = r.timestamp AND c.station_id = ?) as demand_kw
         FROM renewables r
+        WHERE r.station_id = ?
         ORDER BY r.timestamp DESC
         LIMIT 24
-    """)
+    """, (station_id, station_id))
     rows = cursor.fetchall()
     conn.close()
 
@@ -57,5 +56,5 @@ def find_shift_recommendations():
 
 
 if __name__ == "__main__":
-    result = find_shift_recommendations()
+    result = find_shift_recommendations("bharati")
     print(result)

@@ -5,19 +5,21 @@ from sklearn.ensemble import IsolationForest
 def get_connection():
     return sqlite3.connect("station_data.db")
 
-def detect_anomalies():
+def detect_anomalies(station_id="bharati"):
     conn = get_connection()
     df = pd.read_sql_query(
-        "SELECT timestamp, equipment_id, vibration, temperature FROM equipment_sensors ORDER BY timestamp ASC",
-        conn
+        "SELECT timestamp, equipment_id, vibration, temperature FROM equipment_sensors WHERE station_id = ? ORDER BY timestamp ASC",
+        conn, params=(station_id,)
     )
     conn.close()
+
+    if df.empty:
+        return [{"message": f"No equipment sensor data available for {station_id}"}]
 
     results = []
 
     for equipment in df["equipment_id"].unique():
         equipment_df = df[df["equipment_id"] == equipment].copy()
-
         features = equipment_df[["vibration", "temperature"]]
 
         model = IsolationForest(contamination=0.05, random_state=42)
@@ -27,7 +29,6 @@ def detect_anomalies():
 
         if not anomalies.empty:
             latest_anomaly = anomalies.iloc[-1]
-
             normal_vibration_avg = equipment_df["vibration"].median()
             normal_temp_avg = equipment_df["temperature"].median()
             vibration_deviation = round(float(latest_anomaly["vibration"] - normal_vibration_avg), 2)
@@ -45,15 +46,12 @@ def detect_anomalies():
                 "severity": severity
             })
         else:
-            results.append({
-                "equipment_id": equipment,
-                "severity": "NORMAL"
-            })
+            results.append({"equipment_id": equipment, "severity": "NORMAL"})
 
     return results
 
 
 if __name__ == "__main__":
-    results = detect_anomalies()
+    results = detect_anomalies("bharati")
     for r in results:
         print(r)

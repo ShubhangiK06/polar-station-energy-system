@@ -1,0 +1,400 @@
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { STATIONS, type StationConfig, type StationId } from "@/lib/station-data";
+import { fetchDispatch, fetchCurrentConditions } from "@/lib/api";
+import { fetchFuel, fetchFuelForecast, fetchConsumption, fetchShiftRecommendations, fetchLoadShedding, fetchRenewables, fetchEquipmentHealth, fetchSavings } from "@/lib/api";
+
+interface LiveTelemetry {
+  powerDrawKw: number;
+  utilizationPct: number;
+  flowRateLph: number;
+  tempC: number;
+  windSpeedMs: number;
+  gridFrequencyHz: number;
+  anomalyActive: boolean;
+}
+
+interface LiveFuel {
+  remainingL: number;
+  capacityL: number;
+  percent: number;
+  runwayDays: number | null;
+  runwayConfidence: { min: number; max: number } | null;
+  avgDailyConsumptionL: number;
+  history: { date: string; litres: number }[];
+}
+
+interface LoadInfo {
+  zoneBreakdown: { zone: string; kw: number }[];
+  shedding: { required: boolean; message: string; shedZones: any[] };
+  shiftRecommendation: { zone: string; reason: string; surplusKw: number } | null;
+}
+
+interface EnvHistoryPoint {
+  t: string;
+  solar: number;
+  wind: number;
+  temp: number;
+}
+
+interface EquipmentAlert {
+  equipment_id: string;
+  severity: string;
+  latest_anomaly_time?: string;
+  vibration_deviation_from_normal?: number;
+  temperature_deviation_from_normal?: number;
+}
+
+interface SavingsInfo {
+  actualDieselL: number;
+  savedDieselL: number;
+  co2AvoidedKg: number;
+  periodDays: number;
+}
+
+interface StationContextValue {
+  stationId: StationId;
+  station: StationConfig;
+  setStationId: (id: StationId) => void;
+  telemetry: LiveTelemetry;
+  liveFuel: LiveFuel | null;
+  loadInfo: LoadInfo | null;
+  envHistory: EnvHistoryPoint[];
+  equipmentHealth: EquipmentAlert[];
+  savings: SavingsInfo | null;
+
+  triggerAnomaly: () => void;
+  clearAnomaly: () => void;
+  isSatMode: boolean;
+  toggleSatMode: () => void;
+  season: "winter" | "summer";
+  toggleSeason: () => void;
+}
+
+const StationContext = createContext<StationContextValue | null>(null);
+
+const STORAGE_KEY = "psec.station";
+
+export function StationProvider({ children }: { children: ReactNode }) {
+  const [stationId, setStationIdState] = useState<StationId>("bharati");
+  const [anomalyActive, setAnomalyActive] = useState(false);
+  const [isSatMode, setIsSatMode] = useState(false);
+  const [season, setSeason] = useState<"winter" | "summer">("winter");
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      try {
+        const saved = window.localStorage.getItem(STORAGE_KEY);
+        if (saved && saved in STATIONS) {
+          setStationIdState(saved as StationId);
+        }
+      } catch (err) {
+        console.warn("Failed to load saved station state:", err);
+      }
+    }
+  }, []);
+
+  const rawStation = STATIONS[stationId];
+
+  const baseStation: StationConfig = useMemo(() => {
+    if (season === "summer") {
+      return {
+        ...rawStation,
+        polarPhase: "polar day",
+        daylightHours: 24,
+      };
+    }
+    return rawStation;
+  }, [rawStation, season, stationId]);
+
+  const [liveFuel, setLiveFuel] = useState<LiveFuel | null>(null);
+  const [loadInfo, setLoadInfo] = useState<LoadInfo | null>(null);
+  const [envHistory, setEnvHistory] = useState<EnvHistoryPoint[]>([]);
+  const [equipmentHealth, setEquipmentHealth] = useState<EquipmentAlert[]>([]);
+  const [savings, setSavings] = useState<SavingsInfo | null>(null);
+  const [telemetry, setTelemetry] = useState<LiveTelemetry>({
+    powerDrawKw: baseStation.powerDrawKw,
+    utilizationPct: (baseStation.powerDrawKw / baseStation.generatorCapacityKw) * 100,
+    flowRateLph: Number((baseStation.dailyConsumptionL / 24).toFixed(1)),
+    tempC: baseStation.outsideTempC,
+    windSpeedMs: baseStation.windSpeedMs,
+    gridFrequencyHz: 50.0,
+    anomalyActive: false,
+  });
+
+  const setStationId = (id: StationId) => {
+    setStationIdState(id);
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, id);
+      } catch (err) {
+        console.warn("Failed to save station state:", err);
+      }
+    }
+    setAnomalyActive(false);
+  };
+
+  // Poll the REAL backend for live telemetry instead of generating random jitter.
+  // Fast endpoints only (dispatch, current-conditions) - never the slow Prophet ones here.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function refreshFromBackend() {
+      try {
+        const [dispatch, conditions] = await Promise.all([
+          fetchDispatch(stationId),
+          fetchCurrentConditions(stationId),
+        ]);
+
+        if (cancelled) return;
+
+        const currentKw = dispatch.demand_kw ?? baseStation.powerDrawKw;
+        const util = baseStation.generatorCapacityKw > 0
+          ? Number(((currentKw / baseStation.generatorCapacityKw) * 100).toFixed(1))
+          : 0;
+
+        setTelemetry({
+          powerDrawKw: currentKw,
+          utilizationPct: util,
+          flowRateLph: Number((baseStation.dailyConsumptionL / 24).toFixed(1)),
+          tempC: conditions.temp_c ?? baseStation.outsideTempC,
+          windSpeedMs: conditions.wind_ms ?? baseStation.windSpeedMs,
+          gridFrequencyHz: 50.0,
+          anomalyActive,
+        });
+      } catch (err) {
+        console.warn("Backend fetch failed, keeping last known telemetry:", err);
+      }
+    }
+
+    refreshFromBackend();
+    const tickIntervalMs = isSatMode ? 15000 : 5000;
+    const interval = setInterval(refreshFromBackend, tickIntervalMs);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [stationId, baseStation, anomalyActive, isSatMode]);
+
+    useEffect(() => {
+    let cancelled = false;
+
+    async function refreshFuel() {
+      try {
+        const [fuelData, forecast] = await Promise.all([
+          fetchFuel(stationId),
+          fetchFuelForecast(stationId),
+        ]);
+        if (cancelled) return;
+
+        const latest = fuelData.fuel?.[0];
+        const allReadings = fuelData.fuel ?? [];
+        if (latest) {
+          const avgConsumption = allReadings.length > 0
+            ? allReadings.reduce((sum: number, r: any) => sum + r.diesel_consumed_today, 0) / allReadings.length
+            : baseStation.dailyConsumptionL;
+
+          const history = [...allReadings].reverse().map((r: any) => ({
+            date: r.timestamp.slice(5, 10),
+            litres: Math.round(r.diesel_consumed_today),
+          }));
+
+          setLiveFuel({
+            remainingL: latest.diesel_liters_remaining,
+            capacityL: baseStation.fuelCapacityL,
+            percent: (latest.diesel_liters_remaining / baseStation.fuelCapacityL) * 100,
+            runwayDays: forecast.days_remaining ?? null,
+            runwayConfidence: forecast.confidence_range
+              ? { min: forecast.confidence_range.min_days, max: forecast.confidence_range.max_days }
+              : null,
+            avgDailyConsumptionL: Math.round(avgConsumption),
+            history,
+          });
+        }
+      } catch (err) {
+        console.warn("Fuel fetch failed:", err);
+      }
+    }
+
+    refreshFuel();
+    const interval = setInterval(refreshFuel, 60000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [stationId, baseStation]);
+
+    useEffect(() => {
+    let cancelled = false;
+
+    async function refreshLoadInfo() {
+      try {
+        const [consumption, shedding, shift] = await Promise.all([
+          fetchConsumption(stationId),
+          fetchLoadShedding(stationId),
+          fetchShiftRecommendations(stationId),
+        ]);
+        if (cancelled) return;
+
+        const latestByZone: Record<string, number> = {};
+        for (const row of consumption.consumption ?? []) {
+          if (!(row.zone in latestByZone)) {
+            latestByZone[row.zone] = row.power_kw;
+          }
+        }
+        const zoneBreakdown = Object.entries(latestByZone).map(([zone, kw]) => ({ zone, kw }));
+
+        const firstRec = shift.recommendations?.[0];
+
+        setLoadInfo({
+          zoneBreakdown,
+          shedding: {
+            required: shedding.shedding_required ?? false,
+            message: shedding.message ?? "",
+            shedZones: shedding.shed_zones ?? [],
+          },
+          shiftRecommendation: firstRec
+            ? { zone: firstRec.zone, reason: firstRec.reason, surplusKw: firstRec.available_surplus_kw }
+            : null,
+        });
+      } catch (err) {
+        console.warn("Load info fetch failed:", err);
+      }
+    }
+
+    refreshLoadInfo();
+    const interval = setInterval(refreshLoadInfo, 30000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [stationId]);
+
+    useEffect(() => {
+    let cancelled = false;
+
+    async function refreshEnvHistory() {
+      try {
+        const renewables = await fetchRenewables(stationId);
+        if (cancelled) return;
+
+        const points = [...(renewables.renewables ?? [])].reverse().map((r: any) => ({
+          t: r.timestamp.slice(5, 16).replace("T", " "),
+          solar: r.solar_kw,
+          wind: r.wind_kw,
+          temp: baseStation.outsideTempC,
+        }));
+        setEnvHistory(points);
+      } catch (err) {
+        console.warn("Environmental history fetch failed:", err);
+      }
+    }
+
+    refreshEnvHistory();
+    const interval = setInterval(refreshEnvHistory, 30000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [stationId, baseStation]);
+
+    useEffect(() => {
+    let cancelled = false;
+
+    async function refreshEquipmentHealth() {
+      try {
+        const result = await fetchEquipmentHealth(stationId);
+        if (cancelled) return;
+        setEquipmentHealth(result.equipment_health ?? []);
+      } catch (err) {
+        console.warn("Equipment health fetch failed:", err);
+      }
+    }
+
+    refreshEquipmentHealth();
+    const interval = setInterval(refreshEquipmentHealth, 30000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [stationId]);
+
+    useEffect(() => {
+    let cancelled = false;
+
+    async function refreshSavings() {
+      try {
+        const result = await fetchSavings(stationId);
+        if (cancelled) return;
+        setSavings({
+          actualDieselL: result.actual_diesel_used_liters ?? 0,
+          savedDieselL: result.diesel_saved_liters ?? 0,
+          co2AvoidedKg: result.co2_avoided_kg ?? 0,
+          periodDays: result.period_days ?? 0,
+        });
+      } catch (err) {
+        console.warn("Savings fetch failed:", err);
+      }
+    }
+
+    refreshSavings();
+    const interval = setInterval(refreshSavings, 60000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [stationId]);
+
+  const triggerAnomaly = () => setAnomalyActive(true);
+  const clearAnomaly = () => setAnomalyActive(false);
+  const toggleSatMode = () => setIsSatMode((prev) => !prev);
+  const toggleSeason = () => setSeason((prev) => (prev === "winter" ? "summer" : "winter"));
+
+  const value = useMemo(
+    () => ({
+      stationId,
+      station: baseStation,
+      setStationId,
+      telemetry,
+      liveFuel,
+      loadInfo,
+      envHistory,
+      equipmentHealth,
+      savings,
+      triggerAnomaly,
+      clearAnomaly,
+      isSatMode,
+      toggleSatMode,
+      season,
+      toggleSeason,
+    }),
+    [stationId, baseStation, telemetry, liveFuel, loadInfo, envHistory, equipmentHealth, savings, anomalyActive, isSatMode, season],
+  );
+
+  return <StationContext.Provider value={value}>{children}</StationContext.Provider>;
+}
+
+export function useStation() {
+  const ctx = useContext(StationContext);
+  if (!ctx) throw new Error("useStation must be used inside StationProvider");
+  return ctx;
+}
+
+export function useLiveValue(base: number, amplitude = 0.015, intervalMs = 2200) {
+  const [value, setValue] = useState(base);
+
+  useEffect(() => {
+    setValue(base);
+    const id = setInterval(() => {
+      setValue(base * (1 + (Math.random() - 0.5) * 2 * amplitude));
+    }, intervalMs);
+    return () => clearInterval(id);
+  }, [base, amplitude, intervalMs]);
+
+  return value;
+}
