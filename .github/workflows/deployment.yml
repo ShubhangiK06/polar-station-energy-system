@@ -1,0 +1,36 @@
+name: Record Production Deployment
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  deployments: write
+
+jobs:
+  deployment:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Create GitHub deployment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEPLOYMENT_ID=$(gh api \
+            --method POST \
+            "/repos/${GITHUB_REPOSITORY}/deployments" \
+            -f ref="${GITHUB_SHA}" \
+            -f environment="production" \
+            -f description="Render production deployment" \
+            -F auto_merge=false \
+            -F required_contexts='[]' \
+            --jq '.id')
+
+          gh api \
+            --method POST \
+            "/repos/${GITHUB_REPOSITORY}/deployments/${DEPLOYMENT_ID}/statuses" \
+            -f state="success" \
+            -f environment="production" \
+            -f description="Deployment recorded"
